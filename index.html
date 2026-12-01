@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Multiplayer 3D Museum</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Inter', sans-serif;
+        }
+        #game-canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            background-color: rgba(0, 0, 0, 0.7);
+            color: white;
+            z-index: 10;
+            transition: opacity 0.3s;
+        }
+        #crosshair {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 10px;
+            height: 10px;
+            background-color: white;
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 5;
+            pointer-events: none;
+            mix-blend-mode: difference;
+        }
+        .hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+    </style>
+    <!-- Load Three.js and PointerLockControls from CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/PointerLockControls.js"></script>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <h1 class="text-5xl font-bold mb-4 tracking-tight text-white drop-shadow-lg">Museum Explorer</h1>
+        <p class="text-lg mb-8 text-gray-300 max-w-md text-center">Use <kbd class="bg-gray-800 p-1 rounded">W</kbd> <kbd class="bg-gray-800 p-1 rounded">A</kbd> <kbd class="bg-gray-800 p-1 rounded">S</kbd> <kbd class="bg-gray-800 p-1 rounded">D</kbd> to move.<br>Look around with your mouse.</p>
+        <button id="start-btn" class="px-8 py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-full font-semibold shadow-lg shadow-blue-500/50 transition transform hover:scale-105">
+            Click to Enter (Lock Mouse)
+        </button>
+        <div id="loading-text" class="mt-4 text-sm text-gray-400">Connecting to multiplayer...</div>
+    </div>
+
+    <div id="crosshair"></div>
+    <div id="game-canvas"></div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global environment variables provided by the system
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-3d-museum-app';
+        const firebaseConfigStr = typeof __firebase_config !== 'undefined' ? __firebase_config : '{}';
+        let firebaseConfig = {};
+        
+        try {
+            firebaseConfig = JSON.parse(firebaseConfigStr);
+        } catch (e) {
+            console.error("Invalid firebase config");
+        }
+
+        let db, auth, userId;
+        const remotePlayersData = {}; // Raw data from Firestore
+        const remotePlayerMeshes = {}; // Three.js meshes for other players
+        const myColor = Math.random() * 0xffffff; // Assign a random color to this player
+
+        // Three.js setup variables
+        let camera, scene, renderer, controls;
+        let moveForward = false;
+        let moveBackward = false;
+        let moveLeft = false;
+        let moveRight = false;
+        let prevTime = performance.now();
+        const velocity = new THREE.Vector3();
+        const direction = new THREE.Vector3();
+
+        // UI Elements
+        const uiLayer = document.getElementById('ui-layer');
+        const startBtn = document.getElementById('start-btn');
+        const loadingText = document.getElementById('loading-text');
+
+        initGame();
+
+        async function initGame() {
+            // 1. Initialize Firebase & Auth (CRITICAL to do before DB queries)
+            if (Object.keys(firebaseConfig).length > 0) {
+                const app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                try {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                    userId = auth.currentUser.uid;
+                    loadingText.innerText = "Connected! Player ID: " + userId.substring(0, 5) + "...";
+                    setupMultiplayer();
+                } catch (error) {
+                    console.error("Auth error:", error);
+                    loadingText.innerText = "Offline Mode (Auth failed)";
+                }
+            } else {
+                loadingText.innerText = "Offline Mode (No config)";
+            }
+
+            // 2. Initialize Three.js Engine
+            initThreeJS();
+            animate();
+        }
+
+        function initThreeJS() {
+            const container = document.getElementById('game-canvas');
+
+            // Scene setup
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x111111);
+            scene.fog = new THREE.Fog(0x111111, 10, 50);
+
+            // Camera setup
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.y = 1.6; // Average eye height
+
+            // Renderer setup
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            container.appendChild(renderer.domElement);
+
+            // Lighting
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.3);
+            scene.add(ambientLight);
+
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            dirLight.position.set(10, 20, 10);
+            dirLight.castShadow = true;
+            dirLight.shadow.camera.top = 20;
+            dirLight.shadow.camera.bottom = -20;
+            dirLight.shadow.camera.left = -20;
+            dirLight.shadow.camera.right = 20;
+            scene.add(dirLight);
+
+            // Build Museum Environment
+            buildMuseum();
+
+            // Controls setup
+            controls = new THREE.PointerLockControls(camera, document.body);
+            
+            startBtn.addEventListener('click', () => {
+                controls.lock();
+            });
+
+            controls.addEventListener('lock', () => {
+                uiLayer.classList.add('hidden');
+            });
+
+            controls.addEventListener('unlock', () => {
+                uiLayer.classList.remove('hidden');
+            });
+
+            // Input listeners
+            const onKeyDown = function (event) {
+                switch (event.code) {
+                    case 'ArrowUp':
+                    case 'KeyW': moveForward = true; break;
+                    case 'ArrowLeft':
+                    case 'KeyA': moveLeft = true; break;
+                    case 'ArrowDown':
+                    case 'KeyS': moveBackward = true; break;
+                    case 'ArrowRight':
+                    case 'KeyD': moveRight = true; break;
+                }
+            };
+
+            const onKeyUp = function (event) {
+                switch (event.code) {
+                    case 'ArrowUp':
+                    case 'KeyW': moveForward = false; break;
+                    case 'ArrowLeft':
+                    case 'KeyA': moveLeft = false; break;
+                    case 'ArrowDown':
+                    case 'KeyS': moveBackward = false; break;
+                    case 'ArrowRight':
+                    case 'KeyD': moveRight = false; break;
+                }
+            };
+
+            document.addEventListener('keydown', onKeyDown);
+            document.addEventListener('keyup', onKeyUp);
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function buildMuseum() {
+            // Floor
+            const floorGeo = new THREE.PlaneGeometry(60, 60);
+            const floorMat = new THREE.MeshStandardMaterial({ 
+                color: 0x333333, 
+                roughness: 0.8, 
+                metalness: 0.2 
+            });
+            const floor = new THREE.Mesh(floorGeo, floorMat);
+            floor.rotation.x = -Math.PI / 2;
+            floor.receiveShadow = true;
+            scene.add(floor);
+
+            // Wall Material
+            const wallMat = new THREE.MeshStandardMaterial({ color: 0xeeeeee, roughness: 0.9 });
+
+            // Create Walls
+            const createWall = (w, h, d, x, y, z) => {
+                const geo = new THREE.BoxGeometry(w, h, d);
+                const mesh = new THREE.Mesh(geo, wallMat);
+                mesh.position.set(x, y, z);
+                mesh.receiveShadow = true;
+                mesh.castShadow = true;
+                scene.add(mesh);
+            };
+
+            // Perimeter walls
+            createWall(60, 10, 1, 0, 5, -30); // North
+            createWall(60, 10, 1, 0, 5, 30);  // South
+            createWall(1, 10, 60, -30, 5, 0); // West
+            createWall(1, 10, 60, 30, 5, 0);  // East
+
+            // Pedestals & Art
+            const pedestalMat = new THREE.MeshStandardMaterial({ color: 0x222222 });
+            const artColors = [0xff5555, 0x55ff55, 0x5555ff, 0xffff55, 0xff55ff];
+
+            for (let i = 0; i < 5; i++) {
+                // Pedestal
+                const pedGeo = new THREE.BoxGeometry(2, 1, 2);
+                const ped = new THREE.Mesh(pedGeo, pedestalMat);
+                const px = (Math.random() - 0.5) * 40;
+                const pz = (Math.random() - 0.5) * 40;
+                ped.position.set(px, 0.5, pz);
+                ped.castShadow = true;
+                ped.receiveShadow = true;
+                scene.add(ped);
+
+                // Abstract Art Piece
+                const artGeo = new THREE.BoxGeometry(1, 1, 1);
+                const artMat = new THREE.MeshStandardMaterial({ 
+                    color: artColors[i % artColors.length],
+                    metalness: 0.5,
+                    roughness: 0.2
+                });
+                const art = new THREE.Mesh(artGeo, artMat);
+                art.position.set(px, 1.5, pz);
+                art.castShadow = true;
+                // Add a small rotation to the art piece
+                art.rotation.x = Math.random() * Math.PI;
+                art.rotation.y = Math.random() * Math.PI;
+                scene.add(art);
+
+                // Add a spotlight to the art
+                const spotLight = new THREE.SpotLight(0xffffff, 2);
+                spotLight.position.set(px, 5, pz);
+                spotLight.target = art;
+                spotLight.angle = Math.PI / 6;
+                spotLight.penumbra = 0.5;
+                spotLight.castShadow = true;
+                scene.add(spotLight);
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- MULTIPLAYER LOGIC ---
+        
+        function setupMultiplayer() {
+            if (!db || !userId) return;
+
+            // Follow STRICT PATH RULE: /artifacts/{appId}/public/data/{collectionName}
+            const playersRef = collection(db, 'artifacts', appId, 'public', 'data', 'players');
+
+            // Listen to other players' movements
+            onSnapshot(playersRef, (snapshot) => {
+                snapshot.docChanges().forEach((change) => {
+                    const data = change.doc.data();
+                    const docId = change.doc.id;
+
+                    if (docId === userId) return; // Ignore our own updates
+
+                    if (change.type === "added" || change.type === "modified") {
+                        remotePlayersData[docId] = data;
+                        updateRemotePlayerMesh(docId, data);
+                    }
+                    if (change.type === "removed") {
+                        removeRemotePlayer(docId);
+                    }
+                });
+            }, (error) => {
+                console.error("Firestore onSnapshot error:", error);
+            });
+
+            // Start loop to send our position to Firebase
+            setInterval(syncLocalPosition, 100); // 10 times a second
+        }
+
+        function updateRemotePlayerMesh(id, data) {
+            if (!remotePlayerMeshes[id]) {
+                // Create a new mesh for the remote player
+                const geo = new THREE.BoxGeometry(1, 1.8, 1);
+                const mat = new THREE.MeshStandardMaterial({ color: data.color || 0xffffff });
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.castShadow = true;
+                mesh.receiveShadow = true;
+                scene.add(mesh);
+                remotePlayerMeshes[id] = mesh;
+                
+                // Initialize position immediately to avoid lerp from 0,0,0
+                mesh.position.set(data.x, data.y, data.z);
+                mesh.rotation.y = data.rotY;
+            } else {
+                // We update the data, and lerp will handle smoothing in the animate loop
+                remotePlayersData[id] = data;
+            }
+        }
+
+        function removeRemotePlayer(id) {
+            if (remotePlayerMeshes[id]) {
+                scene.remove(remotePlayerMeshes[id]);
+                remotePlayerMeshes[id].geometry.dispose();
+                remotePlayerMeshes[id].material.dispose();
+                delete remotePlayerMeshes[id];
+                delete remotePlayersData[id];
+            }
+        }
+
+        async function syncLocalPosition() {
+            if (!db || !userId) return;
+            // Only sync if controls are active to save bandwidth
+            if (!controls.isLocked) return;
+
+            const playerDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'players', userId);
+            
+            try {
+                await setDoc(playerDocRef, {
+                    x: camera.position.x,
+                    y: camera.position.y - 1.6, // send root/feet position (assuming camera is at y=1.6)
+                    z: camera.position.z,
+                    rotY: camera.rotation.y, // Send yaw
+                    color: myColor,
+                    lastActive: Date.now()
+                });
+            } catch (err) {
+                console.error("Error updating position:", err);
+            }
+        }
+
+        // --- RENDER LOOP ---
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const time = performance.now();
+            const delta = (time - prevTime) / 1000;
+
+            if (controls && controls.isLocked) {
+                // Smooth WASD Movement physics
+                velocity.x -= velocity.x * 10.0 * delta;
+                velocity.z -= velocity.z * 10.0 * delta;
+
+                direction.z = Number(moveForward) - Number(moveBackward);
+                direction.x = Number(moveRight) - Number(moveLeft);
+                direction.normalize(); // consistent movement in all directions
+
+                const moveSpeed = 40.0; // Movement speed factor
+
+                if (moveForward || moveBackward) velocity.z -= direction.z * moveSpeed * delta;
+                if (moveLeft || moveRight) velocity.x -= direction.x * moveSpeed * delta;
+
+                controls.moveRight(-velocity.x * delta);
+                controls.moveForward(-velocity.z * delta);
+
+                // Simple Boundary collisions (Keep inside museum)
+                if (camera.position.x > 29) camera.position.x = 29;
+                if (camera.position.x < -29) camera.position.x = -29;
+                if (camera.position.z > 29) camera.position.z = 29;
+                if (camera.position.z < -29) camera.position.z = -29;
+            }
+
+            // Interpolate remote players for smooth movement
+            for (const id in remotePlayerMeshes) {
+                const mesh = remotePlayerMeshes[id];
+                const targetData = remotePlayersData[id];
+                
+                if (targetData) {
+                    // Lerp position (0.1 is the interpolation factor)
+                    mesh.position.x += (targetData.x - mesh.position.x) * 0.2;
+                    mesh.position.y += ((targetData.y + 0.9) - mesh.position.y) * 0.2; // Add 0.9 to align box center
+                    mesh.position.z += (targetData.z - mesh.position.z) * 0.2;
+                    
+                    // Slerp/Lerp rotation Y
+                    // Simple angular lerp
+                    const rotDiff = targetData.rotY - mesh.rotation.y;
+                    // Normalize angle
+                    let normDiff = (rotDiff + Math.PI) % (Math.PI * 2) - Math.PI;
+                    if (normDiff < -Math.PI) normDiff += Math.PI * 2;
+                    mesh.rotation.y += normDiff * 0.2;
+                    
+                    // Basic heartbeat timeout cleanup (remove if inactive for 10 seconds)
+                    if (Date.now() - targetData.lastActive > 10000) {
+                         removeRemotePlayer(id);
+                    }
+                }
+            }
+
+            prevTime = time;
+            if (renderer && scene && camera) {
+                renderer.render(scene, camera);
+            }
+        }
+    </script>
+</body>
+</html>
